@@ -1,37 +1,22 @@
-"""Sync de memorias de Claude Code ↔ corpus del gateway — reconciliación cross-equipo.
+"""Sync bidireccional de ``~/.claude/projects/<proj>/memory/*.md`` con el corpus del gateway.
 
-``focusyn memory sync`` recorre ``~/.claude/projects/<proj>/memory/``, recoge los ``*.md``
-(incl. ``MEMORY.md``; **ignora** los ``.jsonl`` de transcripts) y los reconcilia contra la
-partición corpus **en los dos sentidos**: sube lo que cambió acá y baja lo que cambió en otra
-máquina. El corpus es el punto de encuentro entre equipos, no el espejo de uno.
-
-Tres invariantes lo gobiernan:
-
-1. **Nunca borra por su cuenta.** El sync sólo crea, actualiza y descarga. Borrar del corpus
-   es ``focusyn memory forget`` — explícito y enumerado. La versión anterior deducía los
-   borrados de la *ausencia* (``prune``), y por eso un ``memory/`` vacío —una máquina recién
-   migrada, un directorio que no se copió— borraba el proyecto entero del corpus.
-2. **Ante discrepancia real, se detiene.** Si un archivo cambió de los dos lados desde la
-   última reconciliación, es CONFLICTO: no sube ni baja, lo reporta y sigue con el resto.
-   Se resuelve con ``focusyn memory resolve --prefer-local|--prefer-remote``.
-3. **La comparación es por contenido, no por fecha.** ``body_hash_of`` (SHA-256 del body sin
-   frontmatter) debe dar byte-idéntico al del gateway; los mtime no viajan entre máquinas y
-   una copia de archivos los reescribe.
-
-La clasificación es a **tres bandas** (local / remoto / base), donde *base* es el estado de la
-última reconciliación exitosa, guardado en el journal. Sin base no se puede distinguir "el
-otro equipo lo creó" de "yo lo borré", que es exactamente la ambigüedad que causaba borrados
-silenciosos.
-
-Ver el vault: ADR MEL-DEC-130 (corpus claude-memory).
+Invariantes: nunca borra por su cuenta (eso es ``memory forget``); lo que cambió de los dos
+lados es CONFLICTO y no se mueve; se compara por ``body_hash_of``, no por fecha. La
+clasificación es a tres bandas: local × remoto × *base* (la última reconciliación, en el
+journal). ADR MEL-DEC-130.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -40,15 +25,13 @@ from urllib.parse import urlsplit
 import httpx
 
 from focusyn_cli.contracts import CORPUS_PARTITION_DEFAULT, IngestSyncOut
+from focusyn_cli.errors import CliError
 
-# Raíz por defecto de los proyectos de Claude Code en el host.
 DEFAULT_PROJECTS_ROOT = Path.home() / ".claude" / "projects"
-# Subdirectorio de memorias dentro de cada proyecto.
 _MEMORY_SUBDIR = "memory"
-# Header de autenticación del gateway (mismo que el resto de la API por key).
 _AGENT_KEY_HEADER = "X-Agent-Key"
-# Versión del formato del journal (migrable sin romper: un formato viejo se descarta).
 _JOURNAL_VERSION = 1
+LOCK_WAIT_S = 60.0
 
 
 # --------------------------------------------------------------------------- #
@@ -105,16 +88,7 @@ class ProjectSyncResult:
 
 
 def discover_projects(projects_root: Path) -> list[MemoryProject]:
-    """Lista los proyectos bajo ``projects_root`` con un ``memory/`` **no vacío**.
-
-    Un ``memory/`` vacío se ignora deliberadamente: bajo el modelo anterior significaba
-    "borrá todo lo de este proyecto en el corpus", que es lo que un directorio recién creado
-    (o no copiado al migrar de máquina) dice sin querer. Ahora un proyecto sin memorias
-    locales simplemente no participa del push; si el corpus tiene memorias suyas, se
-    descargan cuando el proyecto se pide explícitamente con ``--project``.
-
-    Orden estable por slug (determinista).
-    """
+    """Proyectos con un ``memory/`` NO vacío, por slug. Uno vacío entra sólo con ``--project``."""
     if not projects_root.is_dir():
         return []
     out: list[MemoryProject] = []
@@ -202,19 +176,73 @@ def _gateway_key(gateway_url: str) -> str:
     return parts.netloc or gateway_url
 
 
-def load_journal(gateway_url: str) -> dict[str, str]:
-    """``{rel_path -> body_hash}`` de la última reconciliación con ese gateway.
+class JournalCorrupt(CliError):
+    """El journal existe pero no se puede leer, y tampoco su respaldo."""
 
-    Un journal ausente, ilegible o de otra versión devuelve ``{}`` — que es el bootstrap:
-    sin base, lo que coincide de los dos lados siembra la base y lo que difiere es conflicto.
-    """
-    path = journal_path()
+
+class SyncLockBusy(CliError):
+    """Otro ``memory sync`` tiene el candado y no lo soltó a tiempo."""
+
+
+def _backup_path(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def _parse_journal(path: Path) -> dict[str, object] | None:
+    """El JSON del archivo, o ``None`` si está ausente o ilegible."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _read_journal_raw(path: Path) -> dict[str, object]:
+    """Journal crudo. Ausente ⇒ ``{}`` (bootstrap); ilegible ⇒ el respaldo, o ``JournalCorrupt``.
+
+    Un journal ilegible NO es «sin base»: sin base, un borrado de un lado pasa por alta del
+    otro y se resucita.
+    """
+    if not path.exists():
         return {}
-    if not isinstance(raw, dict) or raw.get("version") != _JOURNAL_VERSION:
-        return {}
+    raw = _parse_journal(path)
+    if raw is None:
+        raw = _parse_journal(_backup_path(path))
+        if raw is not None:
+            # El respaldo va una corrida atrás: lo sincronizado en la última no tiene base.
+            sys.stderr.write(f"⚠ journal {path} ilegible: uso el respaldo de la corrida anterior\n")
+    if raw is None:
+        raise JournalCorrupt(
+            f"el journal {path} está ilegible y no hay respaldo sano. Revisalo; para arrancar "
+            f"sin base, movelo a un lado (mv {path} {path}.roto) y corré el sync de nuevo."
+        )
+    version = raw.get("version")
+    if isinstance(version, int) and version > _JOURNAL_VERSION:
+        raise JournalCorrupt(
+            f"el journal {path} es de un CLI más nuevo (v{version}); actualizá `focusyn`"
+        )
+    return raw if version == _JOURNAL_VERSION else {}
+
+
+def _atomic_write(path: Path, text: str, *, durable: bool = True) -> None:
+    """Escribe a un temporal del mismo directorio (0600) y lo cambia por ``path`` de un golpe."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            if durable:
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_journal(gateway_url: str) -> dict[str, str]:
+    """``{rel_path -> body_hash}`` de la última reconciliación con ese gateway."""
+    raw = _read_journal_raw(journal_path())
     gateways = raw.get("gateways")
     if not isinstance(gateways, dict):
         return {}
@@ -228,23 +256,16 @@ def load_journal(gateway_url: str) -> dict[str, str]:
 
 
 def save_journal(gateway_url: str, docs: dict[str, str], *, path_prefixes: list[str]) -> Path:
-    """Persiste la base para ``gateway_url``, reemplazando sólo los prefijos reconciliados.
+    """Persiste la base de ``gateway_url``: reemplaza sólo ``path_prefixes``, conserva el resto.
 
-    Correr con ``--project`` no debe invalidar la base de los proyectos que no se tocaron:
-    se conserva todo lo que caiga fuera de ``path_prefixes``.
+    Atómico, y deja en ``.bak`` la versión anterior sana. Llamar con ``sync_lock`` tomado.
     """
     path = journal_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("version") != _JOURNAL_VERSION:
-            raw = {}
-    except (OSError, ValueError):
-        raw = {}
+    previous_raw = _read_journal_raw(path)
 
-    gateways = raw.get("gateways")
-    if not isinstance(gateways, dict):
-        gateways = {}
+    gateways = previous_raw.get("gateways")
+    gateways = dict(gateways) if isinstance(gateways, dict) else {}
     key = _gateway_key(gateway_url)
     entry = gateways.get(key)
     previous: dict[str, str] = {}
@@ -252,19 +273,62 @@ def save_journal(gateway_url: str, docs: dict[str, str], *, path_prefixes: list[
         previous = {str(k): str(v) for k, v in entry["docs"].items()}
 
     merged = {
-        rel: h
-        for rel, h in previous.items()
-        if not any(rel.startswith(p) for p in path_prefixes)
+        rel: h for rel, h in previous.items() if not any(rel.startswith(p) for p in path_prefixes)
     }
     merged.update(docs)
     gateways[key] = {"partition": CORPUS_PARTITION_DEFAULT, "docs": merged}
 
-    path.write_text(
+    if previous_raw and _parse_journal(path) is not None:
+        # Sin fsync: si el respaldo se pierde en un corte, el principal sigue sano.
+        _atomic_write(
+            _backup_path(path), json.dumps(previous_raw, indent=2, sort_keys=True), durable=False
+        )
+    _atomic_write(
+        path,
         json.dumps({"version": _JOURNAL_VERSION, "gateways": gateways}, indent=2, sort_keys=True),
-        encoding="utf-8",
     )
-    path.chmod(0o600)  # mismo trato que el config: es estado de la cuenta, no público
     return path
+
+
+@contextlib.contextmanager
+def sync_lock(wait_s: float = LOCK_WAIT_S) -> Iterator[None]:
+    """Exclusión entre procesos para todo lo que lee-y-escribe el journal.
+
+    Sin él, dos hooks simultáneos leen la misma base y el último en guardar pisa al otro.
+    """
+    path = journal_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise SyncLockBusy(
+                        f"otro `memory sync` sigue corriendo (candado {lock_path}); "
+                        f"esperé {wait_s:.0f} s"
+                    ) from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)  # cerrar suelta el candado
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(fd: int) -> None:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+else:
+    import fcntl  # sólo POSIX: importarlo arriba rompe el CLI entero en Windows
+
+    def _try_lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 # --------------------------------------------------------------------------- #
@@ -448,16 +512,22 @@ def apply_plan(
     plan: list[PlanItem],
     local: dict[str, str],
     remote: dict[str, str | None],
+    base: dict[str, str],
 ) -> tuple[ProjectSyncResult, dict[str, str]]:
-    """Ejecuta un plan → ``(resultado, base_nueva)``.
+    """Ejecuta un plan → ``(resultado, base_nueva)`` del prefijo del proyecto.
 
-    La base nueva sólo incluye lo que quedó **efectivamente convergido**: los NOOP, lo subido
-    y lo bajado. Un conflicto no entra — si entrara, la próxima corrida creería que ese estado
-    fue acordado y el conflicto desaparecería sin que nadie lo resolviera.
+    La base avanza sólo con lo que quedó **convergido y verificado**; todo lo demás
+    (conflictos, subidas que el gateway no indexó, lo que ``--pull-only``/``--push-only``
+    dejó fuera) conserva su base anterior. Perderla convierte un conflicto en un alta o
+    una baja que el sync aplica solo en la corrida siguiente.
     """
     prefix = f"{project.slug}/"
     errors: list[str] = []
-    new_base: dict[str, str] = {}
+    new_base = {
+        rel: h
+        for rel, h in base.items()
+        if rel.startswith(prefix) and (rel in local or remote.get(rel) is not None)
+    }
     uploaded = downloaded = 0
 
     for item in plan:
@@ -471,8 +541,17 @@ def apply_plan(
         out = client.push(payload, path_prefix=prefix)
         errors.extend(out.errors)
         uploaded = out.created + out.updated
+        # El gateway materializa el archivo aunque la ingesta falle (p. ej. sin embeddings),
+        # y el índice —lo que lee /state— queda viejo: la subida se da por buena sólo si el
+        # índice ya tiene el hash local.
+        try:
+            indexed = client.remote_state(prefix)
+        except httpx.HTTPError as exc:
+            errors.append(f"{prefix}: no se pudo verificar la subida ({exc}); se reintenta")
+            indexed = {}
         for rel, _ in payload:
-            new_base[rel] = local[rel]
+            if indexed.get(rel) == local[rel]:
+                new_base[rel] = local[rel]
 
     to_download = [i.rel_path for i in plan if i.action is Action.DOWNLOAD]
     if to_download:
@@ -485,9 +564,10 @@ def apply_plan(
                 errors.append(f"{rel}: no se pudo escribir: {exc}")
                 continue
             downloaded += 1
-            # La base se siembra con el hash del contenido REALMENTE escrito, no con el que
-            # anunció el índice: si difirieran, la próxima corrida lo vería como cambio local.
-            new_base[rel] = body_hash_of(content)
+            # Se siembra lo que anunció el índice: si el archivo del corpus no coincide con él
+            # (ingesta fallida en otra máquina), la próxima corrida lo re-sube y lo re-indexa.
+            announced = remote.get(rel)
+            new_base[rel] = announced if announced is not None else body_hash_of(content)
 
     conflicts = [i for i in plan if i.action is Action.CONFLICT]
     result = ProjectSyncResult(
@@ -504,7 +584,9 @@ def apply_plan(
 
 __all__ = [
     "DEFAULT_PROJECTS_ROOT",
+    "LOCK_WAIT_S",
     "Action",
+    "JournalCorrupt",
     "MemoryProject",
     "MemorySyncClient",
     "PlanItem",
@@ -520,5 +602,7 @@ __all__ = [
     "plan_project",
     "project_for_slug",
     "save_journal",
+    "sync_lock",
+    "SyncLockBusy",
     "write_memory_doc",
 ]

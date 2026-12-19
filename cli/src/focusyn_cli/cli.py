@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import getpass
 import json
 import shutil
@@ -55,6 +56,7 @@ from focusyn_cli.deadcode import (
 from focusyn_cli.http import CliError, GatewayClient, check_url, version_warning
 from focusyn_cli.memory_sync import (
     DEFAULT_PROJECTS_ROOT,
+    LOCK_WAIT_S,
     Action,
     MemoryProject,
     MemorySyncClient,
@@ -68,6 +70,7 @@ from focusyn_cli.memory_sync import (
     plan_project,
     project_for_slug,
     save_journal,
+    sync_lock,
     write_memory_doc,
 )
 
@@ -971,6 +974,9 @@ def memory_sync(
     quiet: Annotated[
         bool, typer.Option("--quiet", help="Imprime sólo si hubo cambios o error (para el hook).")
     ] = False,
+    lock_wait: Annotated[
+        float, typer.Option("--lock-wait", help="Segundos a esperar si otro sync corre.")
+    ] = LOCK_WAIT_S,
 ) -> None:
     """Reconcilia ``~/.claude/projects/<proj>/memory/*.md`` con el corpus, en ambos sentidos.
 
@@ -984,7 +990,30 @@ def memory_sync(
     if not projects:
         return
     cred = _ingest_credential(profile, gateway_url, api_key)
+    try:
+        # dry-run no escribe el journal: no espera detrás de un sync real.
+        with contextlib.nullcontext() if dry_run else sync_lock(lock_wait):
+            _memory_sync_locked(
+                cred,
+                projects,
+                pull_only=pull_only,
+                push_only=push_only,
+                dry_run=dry_run,
+                quiet=quiet,
+            )
+    except CliError as exc:
+        _fail(exc)
 
+
+def _memory_sync_locked(
+    cred: Credential,
+    projects: list[MemoryProject],
+    *,
+    pull_only: bool,
+    push_only: bool,
+    dry_run: bool,
+    quiet: bool,
+) -> None:
     up = down = same = err = 0
     conflicts: list[PlanItem] = []
     new_base: dict[str, str] = {}
@@ -1006,7 +1035,7 @@ def memory_sync(
                     down += sum(1 for i in plan if i.action is Action.DOWNLOAD)
                     same += sum(1 for i in plan if i.action is Action.NOOP)
                     continue
-                result, base_delta = apply_plan(client, p, plan, local, remote)
+                result, base_delta = apply_plan(client, p, plan, local, remote, base)
             except httpx.HTTPStatusError as exc:
                 typer.secho(
                     f"  ✗ {p.slug}: HTTP {exc.response.status_code} {exc.response.text[:200]}",
@@ -1030,8 +1059,7 @@ def memory_sync(
             if not quiet or result.changed:
                 _report_result(result)
 
-    # El journal se persiste sólo con lo efectivamente convergido, y nunca en dry-run: una
-    # base escrita sin haber movido los archivos haría que la próxima corrida no viera nada.
+    # Nunca en dry-run: una base escrita sin mover los archivos ocultaría el cambio.
     if not dry_run and prefixes:
         save_journal(cred.gateway_url, new_base, path_prefixes=prefixes)
 
@@ -1089,8 +1117,12 @@ def memory_status(
     cred = _ingest_credential(profile, gateway_url, api_key)
     assert cred.api_key is not None
     total = 0
-    with MemorySyncClient(cred.gateway_url, cred.api_key) as client:
+    try:
         base = load_journal(cred.gateway_url)
+    except CliError as exc:
+        _fail(exc)
+        return
+    with MemorySyncClient(cred.gateway_url, cred.api_key) as client:
         for p in projects:
             plan, _, _ = plan_project(client, p, base)
             moves = [i for i in plan if i.action is not Action.NOOP]
@@ -1135,8 +1167,17 @@ def memory_resolve(
         return
     p = project_for_slug(projects_root, slug)
     cred = _ingest_credential(profile, gateway_url, api_key)
-    assert cred.api_key is not None
+    try:
+        with sync_lock():
+            _resolve_locked(cred, p, rel_path, slug, prefer_local=prefer_local)
+    except CliError as exc:
+        _fail(exc)
 
+
+def _resolve_locked(
+    cred: Credential, p: MemoryProject, rel_path: str, slug: str, *, prefer_local: bool
+) -> None:
+    assert cred.api_key is not None
     with MemorySyncClient(cred.gateway_url, cred.api_key) as client:
         if prefer_local:
             contents = dict(collect_memory_docs(p))
@@ -1150,12 +1191,14 @@ def memory_resolve(
             resolved_hash = body_hash_of(contents[rel_path])
             typer.secho(f"✓ subida tu copia de {rel_path}", fg=typer.colors.GREEN)
         else:
+            announced = client.remote_state(f"{slug}/").get(rel_path)
             docs, errors = client.fetch([rel_path])
             if errors or not docs:
                 _fail(CliError(errors[0] if errors else f"no existe en el corpus: {rel_path}"))
                 return
             write_memory_doc(p, rel_path, docs[0][1])
-            resolved_hash = body_hash_of(docs[0][1])
+            # Como en apply_plan: con el índice viejo, la próxima corrida re-sube y re-indexa.
+            resolved_hash = announced or body_hash_of(docs[0][1])
             typer.secho(f"✓ escrita la copia del corpus en {rel_path}", fg=typer.colors.GREEN)
 
     # Sembrar la base cierra el conflicto: sin esto, la próxima corrida volvería a verlo.

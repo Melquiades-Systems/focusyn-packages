@@ -11,7 +11,11 @@ importables; este paquete no importa ``focusyn``.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import multiprocessing
+import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -24,8 +28,11 @@ from focusyn_cli.cli import app
 from focusyn_cli.config import Credential
 from focusyn_cli.memory_sync import (
     Action,
+    JournalCorrupt,
     MemoryProject,
     MemorySyncClient,
+    SyncLockBusy,
+    apply_plan,
     body_hash_of,
     classify,
     collect_memory_docs,
@@ -33,6 +40,7 @@ from focusyn_cli.memory_sync import (
     load_journal,
     local_state,
     save_journal,
+    sync_lock,
     write_memory_doc,
 )
 
@@ -287,19 +295,132 @@ def test_journal_ausente_es_bootstrap(tmp_path: Path, monkeypatch: pytest.Monkey
     assert load_journal("https://gw") == {}
 
 
-def test_journal_corrupto_no_revienta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Un journal ilegible degrada a bootstrap, no aborta el sync."""
+def test_journal_corrupto_sin_respaldo_no_equivale_a_sin_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sin base, un borrado de un lado se resucita como alta: ilegible aborta, no degrada."""
     _isolate_env(tmp_path, monkeypatch)
     (tmp_path / "journal.json").write_text("{no es json", encoding="utf-8")
+    with pytest.raises(JournalCorrupt):
+        load_journal("https://gw")
+    with pytest.raises(JournalCorrupt):
+        save_journal("https://gw", {"p/a.md": "h"}, path_prefixes=["p/"])
+    assert (tmp_path / "journal.json").read_text(encoding="utf-8") == "{no es json"
+
+
+def test_journal_truncado_se_recupera_del_respaldo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    save_journal("https://gw", {"p/a.md": "h1"}, path_prefixes=["p/"])
+    save_journal("https://gw", {"p/a.md": "h2"}, path_prefixes=["p/"])
+    journal = tmp_path / "journal.json"
+    journal.write_text(journal.read_text(encoding="utf-8")[:20], encoding="utf-8")
+
+    assert load_journal("https://gw") == {"p/a.md": "h1"}  # la versión anterior sana
+
+
+def test_journal_se_escribe_atomico(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Una escritura que muere a mitad no deja el journal truncado ni temporales sueltos."""
+    _isolate_env(tmp_path, monkeypatch)
+    save_journal("https://gw", {"p/a.md": "h1"}, path_prefixes=["p/"])
+
+    def boom(*_a: object) -> None:
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr("focusyn_cli.memory_sync.os.replace", boom)
+    with pytest.raises(OSError):
+        save_journal("https://gw", {"p/a.md": "h2"}, path_prefixes=["p/"])
+    monkeypatch.undo()
+    _isolate_env(tmp_path, monkeypatch)
+
+    assert load_journal("https://gw") == {"p/a.md": "h1"}
+    assert not list(tmp_path.glob(".journal.json.*.tmp"))
+
+
+def _guardar_en_bucle(journal: str, slug: str, vueltas: int) -> None:
+    os.environ["FOCUSYN_MEMORY_JOURNAL"] = journal
+    for i in range(vueltas):
+        with sync_lock(300):
+            base = load_journal("https://gw")
+            mios = {k: v for k, v in base.items() if k.startswith(f"{slug}/")}
+            mios[f"{slug}/n{i}.md"] = "h"
+            save_journal("https://gw", mios, path_prefixes=[f"{slug}/"])
+        time.sleep(0.3)  # entre syncs reales hay trabajo fuera del candado
+
+
+def test_syncs_concurrentes_no_se_pisan_la_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dos hooks a la vez: cada uno conserva lo que el otro guardó."""
+    _isolate_env(tmp_path, monkeypatch)
+    ctx = multiprocessing.get_context("fork")
+    procs = [
+        ctx.Process(target=_guardar_en_bucle, args=(str(tmp_path / "journal.json"), s, 10))
+        for s in ("a", "b", "c")
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(300)
+        assert proc.exitcode == 0
+
+    base = load_journal("https://gw")
+    assert len(base) == 30
+    assert {k.split("/")[0] for k in base} == {"a", "b", "c"}
+
+
+def test_sync_lock_ocupado_se_rinde(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    lock = tmp_path / "journal.json.lock"
+    lock.touch()
+    with lock.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        with pytest.raises(SyncLockBusy), sync_lock(0.3):
+            pass
+
+
+def test_journal_version_vieja_se_descarta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    (tmp_path / "journal.json").write_text(json.dumps({"version": 0}), encoding="utf-8")
     assert load_journal("https://gw") == {}
 
 
-def test_journal_version_desconocida_se_descarta(
+def test_journal_de_un_cli_mas_nuevo_no_es_sin_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _isolate_env(tmp_path, monkeypatch)
     (tmp_path / "journal.json").write_text(json.dumps({"version": 99}), encoding="utf-8")
-    assert load_journal("https://gw") == {}
+    with pytest.raises(JournalCorrupt, match="más nuevo"):
+        load_journal("https://gw")
+
+
+def test_usar_el_respaldo_avisa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    save_journal("https://gw", {"p/a.md": "h1"}, path_prefixes=["p/"])
+    save_journal("https://gw", {"p/a.md": "h2"}, path_prefixes=["p/"])
+    (tmp_path / "journal.json").write_text("{roto", encoding="utf-8")
+    load_journal("https://gw")
+    assert "respaldo" in capsys.readouterr().err
+
+
+def test_el_candado_no_importa_fcntl_al_cargar_el_modulo() -> None:
+    """``fcntl`` no existe en Windows: importarlo arriba tumba todos los comandos del CLI."""
+    import ast
+    import inspect
+
+    from focusyn_cli import memory_sync
+
+    tree = ast.parse(inspect.getsource(memory_sync))
+    top = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in node.names
+    }
+    assert "fcntl" not in top and "msvcrt" not in top
 
 
 def test_journal_permisos_0600(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -426,11 +547,17 @@ def test_cliente_eleva_en_error_http() -> None:
 
 
 def _gateway(
-    *, state: dict[str, str], contents: dict[str, str] | None = None
+    *,
+    state: dict[str, str],
+    contents: dict[str, str] | None = None,
+    ingest_ok: bool = True,
 ) -> Callable[[httpx.Request], httpx.Response]:
-    """Gateway falso: /state devuelve `state`, /fetch sirve `contents`, /sync acepta todo."""
+    """Gateway falso con estado: /sync materializa el archivo y, si ``ingest_ok``, indexa.
+
+    Con ``ingest_ok=False`` imita la caída de embeddings: archivo escrito, índice viejo.
+    """
     pushed: list[str] = []
-    contents = contents or {}
+    contents = contents if contents is not None else {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/ingest/state":
@@ -455,16 +582,23 @@ def _gateway(
                 },
             )
         body = json.loads(request.content)
-        pushed.extend(d["rel_path"] for d in body.get("docs", []))
+        errors = []
+        for d in body.get("docs", []):
+            pushed.append(d["rel_path"])
+            contents[d["rel_path"]] = d["content"]
+            if ingest_ok:
+                state[d["rel_path"]] = body_hash_of(d["content"])
+            else:
+                errors.append(f"{d['rel_path']}: embeddings no disponibles")
         return httpx.Response(
             200,
             json={
                 "partition": "claude-memory",
-                "created": len(body.get("docs", [])),
+                "created": len(body.get("docs", [])) if ingest_ok else 0,
                 "updated": 0,
                 "unchanged": 0,
                 "deleted": len(body.get("delete_paths") or []),
-                "errors": [],
+                "errors": errors,
             },
         )
 
@@ -616,7 +750,8 @@ def test_cli_resolve_prefer_remote_escribe_local(
     _isolate_env(tmp_path, monkeypatch)
     _make_project(tmp_path, "proj-a", {"MEMORY.md": "mi versión"})
     handler = _gateway(
-        state={"proj-a/MEMORY.md": "h"}, contents={"proj-a/MEMORY.md": "la del corpus"}
+        state={"proj-a/MEMORY.md": body_hash_of("la del corpus")},
+        contents={"proj-a/MEMORY.md": "la del corpus"},
     )
     _patch_client(monkeypatch, handler)
 
@@ -838,3 +973,151 @@ def test_cli_usa_la_ingest_key_del_config(tmp_path: Path, monkeypatch: pytest.Mo
     result = runner.invoke(app, ["memory", "sync", "--projects-root", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert seen["key"] == "a2a_config_ingest"  # usó la key del config, no el JWT
+
+
+# --------------------------------------------------------------------------- #
+# La base sólo avanza con lo convergido y verificado
+# --------------------------------------------------------------------------- #
+
+
+def test_subida_que_no_se_indexa_no_siembra_la_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Embeddings caídos: ni conflicto falso «borrado en el corpus» ni bucle; se reintenta."""
+    _isolate_env(tmp_path, monkeypatch)
+    _make_project(tmp_path, "proj-a", {"nueva.md": "v1"})
+    state: dict[str, str] = {}
+    _patch_client(monkeypatch, _gateway(state=state, ingest_ok=False))
+
+    first = runner.invoke(app, ["memory", "sync", *_args(tmp_path)])
+    assert first.exit_code == 1  # error reportado
+    assert load_journal("https://gw:7415") == {}
+
+    handler = _gateway(state=state)  # vuelven los embeddings
+    _patch_client(monkeypatch, handler)
+    second = runner.invoke(app, ["memory", "sync", *_args(tmp_path)])
+    assert second.exit_code == 0, second.output
+    assert handler.pushed == ["proj-a/nueva.md"]  # type: ignore[attr-defined]
+    assert load_journal("https://gw:7415") == {"proj-a/nueva.md": body_hash_of("v1")}
+
+
+def test_cambio_que_no_se_indexa_no_entra_en_bucle_de_bajadas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    h0 = body_hash_of("v0")
+    _make_project(tmp_path, "proj-a", {"m.md": "v1"})
+    save_journal("https://gw:7415", {"proj-a/m.md": h0}, path_prefixes=["proj-a/"])
+    state = {"proj-a/m.md": h0}
+    gw = _gateway(state=state, contents={"proj-a/m.md": "v0"}, ingest_ok=False)
+    _patch_client(monkeypatch, gw)
+
+    runner.invoke(app, ["memory", "sync", *_args(tmp_path)])
+    assert load_journal("https://gw:7415") == {"proj-a/m.md": h0}
+
+    handler = _gateway(state=state, contents={"proj-a/m.md": "v1"})
+    _patch_client(monkeypatch, handler)
+    result = runner.invoke(app, ["memory", "sync", *_args(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert handler.pushed == ["proj-a/m.md"]  # type: ignore[attr-defined]  # sube, no baja
+
+
+def test_conflicto_conserva_su_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sin esto, «borrado en el corpus» pasaba a «nuevo acá» y se re-subía solo."""
+    _isolate_env(tmp_path, monkeypatch)
+    _make_project(tmp_path, "proj-a", {"olvidada.md": "x"})
+    save_journal(
+        "https://gw:7415", {"proj-a/olvidada.md": body_hash_of("x")}, path_prefixes=["proj-a/"]
+    )
+    handler = _gateway(state={})
+    _patch_client(monkeypatch, handler)
+
+    for _ in range(2):
+        result = runner.invoke(app, ["memory", "sync", *_args(tmp_path)])
+        assert result.exit_code == 3
+        assert "borrado en el corpus" in result.output
+    assert handler.pushed == []  # type: ignore[attr-defined]
+    assert load_journal("https://gw:7415") == {"proj-a/olvidada.md": body_hash_of("x")}
+
+
+def test_pull_only_conserva_la_base_de_lo_que_no_sube(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    h0 = body_hash_of("v0")
+    _make_project(tmp_path, "proj-a", {"m.md": "v1"})
+    save_journal("https://gw:7415", {"proj-a/m.md": h0}, path_prefixes=["proj-a/"])
+    _patch_client(monkeypatch, _gateway(state={"proj-a/m.md": h0}))
+
+    result = runner.invoke(app, ["memory", "sync", "--pull-only", *_args(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert load_journal("https://gw:7415") == {"proj-a/m.md": h0}
+
+
+def test_bajada_con_indice_viejo_siembra_lo_anunciado(tmp_path: Path) -> None:
+    """Archivo del corpus ≠ índice: la base queda en el índice y la próxima corrida re-sube."""
+    project = _make_project(tmp_path, "proj-a", {})
+    remote: dict[str, str | None] = {"proj-a/m.md": "hash-del-indice"}
+    handler = _gateway(state={"proj-a/m.md": "hash-del-indice"}, contents={"proj-a/m.md": "v1"})
+    plan = classify({}, remote, {})
+    _, new_base = apply_plan(_client(handler), project, plan, {}, remote, {})
+    assert new_base == {"proj-a/m.md": "hash-del-indice"}
+    assert classify(local_state(project), remote, new_base)[0].action is Action.UPLOAD
+
+
+def test_falla_al_verificar_la_subida_no_corta_las_bajadas(tmp_path: Path) -> None:
+    project = _make_project(tmp_path, "proj-a", {"sube.md": "v1"})
+    llamadas = {"state": 0}
+    base_handler = _gateway(state={}, contents={"proj-a/baja.md": "corpus"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/ingest/state":
+            llamadas["state"] += 1
+            return httpx.Response(502)
+        return base_handler(request)
+
+    local = local_state(project)
+    remote: dict[str, str | None] = {"proj-a/baja.md": body_hash_of("corpus")}
+    plan = classify(local, remote, {})
+    result, new_base = apply_plan(_client(handler), project, plan, local, remote, {})
+
+    assert result.downloaded == 1
+    assert any("verificar la subida" in e for e in result.errors)
+    assert "proj-a/sube.md" not in new_base  # sin verificar, la base no avanza
+    assert new_base["proj-a/baja.md"] == body_hash_of("corpus")
+
+
+def test_dry_run_no_espera_el_candado(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    _make_project(tmp_path, "proj-a", {"local.md": "x"})
+    _patch_client(monkeypatch, _gateway(state={}))
+    lock = tmp_path / "journal.json.lock"
+    lock.touch()
+    with lock.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        result = runner.invoke(
+            app, ["memory", "sync", "--dry-run", "--lock-wait", "0.2", *_args(tmp_path)]
+        )
+        busy = runner.invoke(app, ["memory", "sync", "--lock-wait", "0.2", *_args(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert busy.exit_code == 1 and "otro `memory sync`" in busy.output
+
+
+def test_resolve_prefer_remote_con_indice_viejo_siembra_lo_anunciado(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    _make_project(tmp_path, "proj-a", {"m.md": "mía"})
+    _patch_client(
+        monkeypatch, _gateway(state={"proj-a/m.md": "indice-viejo"}, contents={"proj-a/m.md": "F"})
+    )
+    result = runner.invoke(
+        app,
+        [
+            "memory", "resolve", "proj-a/m.md", "--prefer-remote",
+            "--gateway-url", "https://gw:7415", "--api-key", "a2a_test",
+            "--projects-root", str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert load_journal("https://gw:7415") == {"proj-a/m.md": "indice-viejo"}
